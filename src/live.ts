@@ -32,7 +32,28 @@ export interface LiveReview {
   close(): Promise<void>;
 }
 
+/**
+ * The one review the host may currently have. `Opening` covers the launch; a torn-down review is
+ * a `Closed` slot again, and the review itself records its own end in `reader`.
+ */
 type LiveState = { readonly _tag: "Closed" } | { readonly _tag: "Opening" } | LiveOpen;
+
+/**
+ * One journal read pass. `Reading` owns `offset`; `pending` is an append that landed during the
+ * pass, so that same pass reads again instead of a second one racing it. `Stopped` is teardown:
+ * the review reads nothing after it, including records already parsed from the last chunk.
+ */
+type JournalReader =
+  | { readonly _tag: "Idle" }
+  | { readonly _tag: "Reading"; pending: boolean }
+  | { readonly _tag: "Stopped" };
+
+/**
+ * What a review ended up meaning for its journal. `Failed` is set when Hunk reports a failure and
+ * read only at teardown, which then leaves the journal on disk: it holds the only copy of what
+ * went wrong. Every other review is `Live`.
+ */
+type ReviewOutcome = { readonly _tag: "Live" } | { readonly _tag: "Failed" };
 
 /**
  * One review living in a sibling pane. The journal is the only source of truth: Hunk appends a
@@ -67,18 +88,14 @@ interface LiveOpen {
   readonly cancel: AbortController;
   /** Deliveries run on one chain, so the agent reads comments in the order they were saved. */
   sending: Promise<void>;
-  /** An append the reader has not picked up yet. */
-  dirty: boolean;
-  /** True while one read pass owns `offset`. */
-  reading: boolean;
-  /** A `Failure` was reported: its journal holds the only copy of what went wrong. */
-  failure: boolean;
+  /** The journal reader; teardown parks it in `Stopped`, which is also the first-teardown latch. */
+  reader: JournalReader;
+  /** The review's own outcome: whether teardown must keep this journal on disk. */
+  outcome: ReviewOutcome;
   /** A malformed record is reported once per review, not once per read. */
   warned: boolean;
   /** An unreadable journal is reported once per review, not once per append. */
   warnRead: boolean;
-  /** The first teardown wins; a second one would close a pane that is already gone. */
-  closed: boolean;
 }
 
 const asError = (error: unknown): Error =>
@@ -154,7 +171,7 @@ export function createLiveReview(bindings: {
       )
       .catch((error: unknown) => {
         // A host that throws while accepting the message still leaves the journal on disk.
-        if (!review.closed)
+        if (review.reader._tag !== "Stopped")
           review.ctx.ui.notify(`Hunk review failed: ${asError(error).message}`, "error");
       });
     return review.sending;
@@ -233,7 +250,7 @@ export function createLiveReview(bindings: {
     // Every comment has now been handed over, live or in the last batch; only the chained
     // deliveries still need to land before the review goes away.
     await review.sending;
-    await tearDown(review, review.failure);
+    await tearDown(review, review.outcome._tag === "Failed");
   }
 
   function apply(review: LiveOpen, line: string): void {
@@ -265,7 +282,7 @@ export function createLiveReview(bindings: {
         sendBatch(review);
         return;
       case "Failure":
-        review.failure = true;
+        review.outcome = { _tag: "Failed" };
         review.ctx.ui.notify(
           `Hunk reported a failure: ${event.message}\nJournal: ${review.journal}`,
           "error",
@@ -307,8 +324,8 @@ export function createLiveReview(bindings: {
       }
       review.partial = Buffer.from(text.subarray(end + 1));
       for (const line of text.subarray(0, end).toString("utf8").split("\n")) {
-        // An `Exited` record ends the review; the records after it are not comments.
-        if (review.closed) return;
+        // An `Exited` record tears the review down; the records after it are not comments.
+        if (review.reader._tag === "Stopped") return;
         if (line.length === 0) continue;
         apply(review, line);
       }
@@ -326,21 +343,30 @@ export function createLiveReview(bindings: {
   }
 
   /**
-   * Marks the journal dirty and reads it. One pass at a time, and the pass re-checks `dirty`: an
-   * append that lands while the reader is busy would otherwise be lost with the event that saw it.
+   * Reads the journal. One pass at a time, and the pass re-checks `pending`: an append that lands
+   * while the reader is busy would otherwise be lost with the event that saw it.
    */
   function schedule(review: LiveOpen): void {
-    review.dirty = true;
-    if (review.reading || review.closed) return;
-    review.reading = true;
+    const reader = review.reader;
+    if (reader._tag === "Stopped") return;
+    if (reader._tag === "Reading") {
+      // A pass is running; it picks this append up on its next round.
+      reader.pending = true;
+      return;
+    }
+    review.reader = { _tag: "Reading", pending: true };
     void (async () => {
       try {
-        while (review.dirty && !review.closed) {
-          review.dirty = false;
+        for (;;) {
+          const current = review.reader;
+          if (current._tag !== "Reading" || !current.pending) return;
+          current.pending = false;
           await readOnce(review);
         }
       } finally {
-        review.reading = false;
+        const current = review.reader;
+        // A teardown mid-pass stopped the reader for good; otherwise the pass parks it idle.
+        if (current._tag === "Reading") review.reader = { _tag: "Idle" };
       }
     })();
   }
@@ -355,8 +381,9 @@ export function createLiveReview(bindings: {
     keepDirectory: boolean,
     closePane = true,
   ): Promise<void> {
-    if (review.closed) return;
-    review.closed = true;
+    if (review.reader._tag === "Stopped") return;
+    review.reader = { _tag: "Stopped" };
+    // The slot holds the newest review; an older one tearing down late must not clear it.
     if (state === review) state = { _tag: "Closed" };
     review.watcher?.close();
     if (closePane) await review.multiplexer.close(review.pane).catch(() => undefined);
@@ -388,7 +415,7 @@ export function createLiveReview(bindings: {
       // before the pane closes and a review opens where the session is now.
       sendBatch(current);
       await current.sending;
-      await tearDown(current, current.failure);
+      await tearDown(current, current.outcome._tag === "Failed");
     }
     const multiplexer = detectMultiplexer(process.env);
     if (multiplexer === undefined) return "unsupported";
@@ -438,12 +465,10 @@ export function createLiveReview(bindings: {
         partial: Buffer.alloc(0),
         cancel: new AbortController(),
         sending: Promise.resolve(),
-        dirty: false,
-        reading: false,
-        failure: false,
+        reader: { _tag: "Idle" },
+        outcome: { _tag: "Live" },
         warned: false,
         warnRead: false,
-        closed: false,
       };
       review.watcher = watch(journal, () => schedule(review));
       state = review;
@@ -478,7 +503,7 @@ export function createLiveReview(bindings: {
       );
       bindings.announce(current.journal);
     }
-    return tearDown(current, current.failure || unsent > 0);
+    return tearDown(current, current.outcome._tag === "Failed" || unsent > 0);
   }
 
   return {

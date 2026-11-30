@@ -26,31 +26,38 @@ import { excerptFor, newSideLines } from "./excerpt.js";
 import { hunkArgs } from "./views.js";
 
 /**
- * View lifecycle of one review.
+ * The reload Hunk was last asked for, as far as it decides what Hunk mounts next.
  *
- * `Reviewing` holds the mounted view. `Switching` means a reconciler is reloading Hunk; it is
- * also the single-slot inbox for newer requests, so a newer request supersedes the in-flight
- * reload instead of queueing behind it. `Switching` always belongs to a `Running` registration:
- * one torn down mid-reload leaves the switch pending, and the registration that replaces it
- * resumes the reconciler, confirming first whatever Hunk reports as mounted. `Failed` is
- * terminal capture failure: the journal must not be submitted and no view may be requested
- * anymore.
+ * `None`: nothing is outstanding, so a mount is Hunk remounting what it shows. `Running`: Hunk
+ * is loading `view`, so the next mount is that view. `Lost`: a reload of `view` failed, or its
+ * registration was torn down, before Hunk reported a mount; Hunk may still mount it later, so no
+ * mount has a known view until a reload succeeds again.
+ */
+type Reload =
+  | { readonly _tag: "None" }
+  | { readonly _tag: "Running"; readonly view: View }
+  | { readonly _tag: "Lost"; readonly view: View };
+
+/**
+ * View lifecycle of one review. It records switch intent only: the view Hunk mounted is recorded
+ * once, with the changeset it was mounted as (`ChangesetState`).
+ *
+ * `Switching` means a reconciler is reloading Hunk; it is also the single-slot inbox for newer
+ * requests, so a newer request supersedes the in-flight reload instead of queueing behind it.
+ * `Switching` always belongs to a `Running` registration: one torn down mid-reload leaves the
+ * switch pending, and the registration that replaces it resumes the reconciler. `Reviewing` runs
+ * no reconciler; its reload is `None` or `Lost`. `Failed` is terminal capture failure: the
+ * journal must not be submitted and no view may be requested anymore.
  */
 type ReviewState =
-  | { readonly _tag: "Reviewing"; readonly view: View }
+  | { readonly _tag: "Reviewing"; readonly reload: Exclude<Reload, { readonly _tag: "Running" }> }
   | {
       readonly _tag: "Switching";
-      /** View Hunk has confirmed mounted; the previous review until a replacement mounts. */
-      readonly mounted: View;
-      /** View the in-flight reload was asked to load. */
-      readonly target: View;
+      readonly reload: Reload;
       /** Latest requested view; a newer request replaces it, nothing queues. */
       readonly requested: View;
     }
   | { readonly _tag: "Failed"; readonly message: string };
-
-/** A review state that can still capture notes and accept view requests. */
-type ActiveReviewState = Exclude<ReviewState, { readonly _tag: "Failed" }>;
 
 /** One view request either starts a reconciler, feeds the running one, or changes nothing. */
 type SwitchRequest =
@@ -59,11 +66,13 @@ type SwitchRequest =
   | { readonly _tag: "Ignored" };
 
 /**
- * How a switch enters its reconciler. `Known` means the view the state records is the one Hunk
- * shows; `Interrupted` means the reload a torn-down registration abandoned may have mounted a
- * different view, so that record cannot be trusted until the reconciler reloads again.
+ * The view a changeset was mounted as. Hunk reports no view with `changeset_loaded`, so it comes
+ * from the reload that produced the mount (see `mountOf`). `Unconfirmed` is a mount that may be
+ * either the view Hunk showed or the view a lost reload asked for (`reload`).
  */
-type SwitchEntry = { readonly _tag: "Known" } | { readonly _tag: "Interrupted" };
+type Mount =
+  | { readonly _tag: "Known"; readonly view: View }
+  | { readonly _tag: "Unconfirmed"; readonly reload: View };
 
 /**
  * Registration lifecycle of this extension instance inside Hunk's registry. Only a `Running`
@@ -95,25 +104,28 @@ interface ReviewedFile {
 /**
  * Changeset lifecycle. Nothing can be captured before Hunk mounts one: a saved note needs the
  * revision it was saved against and the patch its excerpt is cut from. One transition replaces
- * the whole table, so a revision can never disagree with the files it describes.
+ * the whole table, so a revision can never disagree with the files it describes, nor with the
+ * view the changeset was mounted as.
  *
  * `Reading` is the mounted changeset whose revision git is still resolving. Hunk mounts and
  * paints it immediately, so a note can be saved before the revision lands; such a save waits for
- * this exact resolution rather than reading a revision this changeset does not have. `key`
- * identifies what the revision was derived from (the view and Hunk's title), so remounting the
- * same changeset reuses its revision instead of querying git again.
+ * this exact resolution rather than reading a revision this changeset does not have. The mount
+ * and Hunk's title are what the revision was derived from, so remounting the same changeset
+ * reuses its revision instead of querying git again.
  */
 type ChangesetState =
   | { readonly _tag: "Absent" }
   | {
       readonly _tag: "Present";
-      readonly key: string;
+      readonly mount: Mount;
+      readonly title: string;
       readonly revision: Revision;
       readonly files: ReadonlyMap<string, ReviewedFile>;
     }
   | {
       readonly _tag: "Reading";
-      readonly key: string;
+      readonly mount: Mount;
+      readonly title: string;
       readonly revision: Promise<Revision>;
       readonly files: ReadonlyMap<string, ReviewedFile>;
     };
@@ -162,19 +174,30 @@ interface StatusLineHost {
 }
 
 /**
+ * Working-tree watch of multiplexer mode. `Off` is before startup decides, in a registration
+ * that never watches, and after shutdown. `Watching` holds the watcher and the pending write
+ * burst, if any. `Unwatchable` is a tree that cannot be watched or whose watcher failed: the item
+ * keeps what it last reported until the next changeset, and nothing reports a change again.
+ * `filesChanged` is true while the working tree changed after the mounted changeset was read.
+ */
+type WorkingTree =
+  | { readonly _tag: "Off" }
+  | {
+      readonly _tag: "Watching";
+      readonly watcher: FSWatcher;
+      readonly filesChanged: boolean;
+      readonly burst?: NodeJS.Timeout;
+    }
+  | { readonly _tag: "Unwatchable"; readonly filesChanged: boolean };
+
+/**
  * Multiplexer-mode status: the one item reporting what the agent has received, plus whether the
  * working tree moved since Hunk mounted its changeset. Static mode never fills it.
  */
 interface LiveStatus {
   /** Last context that can paint the status row; the watcher callback receives no context. */
   host?: StatusLineHost;
-  /** True while the working tree changed after the mounted changeset was read. */
-  filesChanged: boolean;
-  /** True once this registration decided about the watcher, so a second startup adds no other. */
-  watching: boolean;
-  watcher?: FSWatcher;
-  /** Pending watcher debounce; cleared on shutdown. */
-  timer?: NodeJS.Timeout;
+  tree: WorkingTree;
 }
 
 // Hunk imports the same module when replacing its extension registry. Keep review
@@ -248,7 +271,8 @@ function paintLiveStatus(review: Review, live: LiveStatus, context?: StatusLineH
   } else {
     spans.push({ text: `pi-hunk live · ${sentCount(review)} sent`, tone: "muted" });
   }
-  if (live.filesChanged) spans.push({ text: " · files changed, r to refresh", tone: "accent" });
+  if (live.tree._tag !== "Off" && live.tree.filesChanged)
+    spans.push({ text: " · files changed, r to refresh", tone: "accent" });
   try {
     controls.set({ id: LIVE_STATUS_ID, spans });
   } catch {
@@ -263,34 +287,76 @@ function paintLiveStatus(review: Review, live: LiveStatus, context?: StatusLineH
  * it is.
  */
 function watchWorkingTree(review: Review, live: LiveStatus): void {
-  live.watching = true;
   try {
     const watcher = watch(review.launch.cwd, { recursive: true }, (_event, filename) => {
       // Hunk keeps its own git state in `.git`; the reviewed files are everything else.
       const name = filename?.replace(/\\/g, "/");
       if (name === ".git" || name?.startsWith(".git/")) return;
-      clearTimeout(live.timer);
-      const timer = setTimeout(() => {
-        live.timer = undefined;
-        live.filesChanged = true;
-        paintLiveStatus(review, live);
-      }, WORKING_TREE_DEBOUNCE_MS);
-      // The indicator must not keep Hunk's process alive once the review is over.
-      timer.unref();
-      live.timer = timer;
+      restartBurst(review, live);
     });
-    watcher.on("error", () => {
-      // An unwatchable tree is not a review failure: drop the indicator, keep the review.
-      live.watcher = undefined;
-      try {
-        watcher.close();
-      } catch {
-        // Already closed.
-      }
-    });
-    live.watcher = watcher;
+    // An unwatchable tree is not a review failure: stop following it and keep the review.
+    watcher.on("error", () => loseWatcher(review, live));
+    live.tree = { _tag: "Watching", watcher, filesChanged: false };
   } catch {
-    live.watcher = undefined;
+    live.tree = { _tag: "Unwatchable", filesChanged: false };
+  }
+}
+
+/** One write restarts the burst: it is reported once the tree stays quiet for the debounce. */
+function restartBurst(review: Review, live: LiveStatus): void {
+  const tree = live.tree;
+  if (tree._tag !== "Watching") return;
+  clearTimeout(tree.burst);
+  const burst = setTimeout(() => settleBurst(review, live), WORKING_TREE_DEBOUNCE_MS);
+  // The indicator must not keep Hunk's process alive once the review is over.
+  burst.unref();
+  live.tree = { ...tree, burst };
+}
+
+function settleBurst(review: Review, live: LiveStatus): void {
+  const tree = live.tree;
+  if (tree._tag !== "Watching") return;
+  live.tree = { _tag: "Watching", watcher: tree.watcher, filesChanged: true };
+  paintLiveStatus(review, live);
+}
+
+/**
+ * A failed watcher reports nothing more. A write its burst already saw still happened, so that is
+ * reported now; a closed tree just paints no further changes.
+ */
+function loseWatcher(review: Review, live: LiveStatus): void {
+  const tree = live.tree;
+  if (tree._tag !== "Watching") return;
+  clearTimeout(tree.burst);
+  const pending = tree.burst !== undefined;
+  live.tree = { _tag: "Unwatchable", filesChanged: tree.filesChanged || pending };
+  closeWatcher(tree.watcher);
+  if (pending) paintLiveStatus(review, live);
+}
+
+/** Hunk mounted the files on disk, so nothing is behind anymore; a pending burst still reports. */
+function treeLoaded(live: LiveStatus): void {
+  if (live.tree._tag !== "Off") live.tree = { ...live.tree, filesChanged: false };
+}
+
+/**
+ * The watcher belongs to its registration: a replacement starts its own, and a closed tree must
+ * not leave a burst painting into a review this registration no longer owns.
+ */
+function stopWatching(live: LiveStatus): void {
+  const tree = live.tree;
+  if (tree._tag === "Watching") {
+    clearTimeout(tree.burst);
+    closeWatcher(tree.watcher);
+  }
+  live.tree = { _tag: "Off" };
+}
+
+function closeWatcher(watcher: FSWatcher): void {
+  try {
+    watcher.close();
+  } catch {
+    // Already closed.
   }
 }
 
@@ -489,40 +555,62 @@ function titleNamesCommits(title: string): boolean {
 }
 
 // View lifecycle: every transition of `ReviewState` lives here, and no handler mutates it
-// field by field.
+// field by field. The view Hunk shows is read from the changeset, never from this state.
+
+/** The view Hunk shows: the launch view until Hunk mounts its first changeset. */
+function mountedAs(launch: ReviewLaunch, changeset: ChangesetState): Mount {
+  return changeset._tag === "Absent" ? { _tag: "Known", view: launch.view } : changeset.mount;
+}
+
+/**
+ * The view the next mount was asked for. Hunk reports no view with `changeset_loaded`, so the
+ * reload this registration gave Hunk is the only evidence: while one runs, the mount it answers
+ * is that reload's view; once one is lost, the mount may be that view or the one Hunk still
+ * shows, and nothing can tell them apart.
+ */
+function mountOf(reload: Reload, shown: Mount): Mount {
+  if (reload._tag === "Running") return { _tag: "Known", view: reload.view };
+  if (reload._tag === "Lost") return { _tag: "Unconfirmed", reload: reload.view };
+  return shown;
+}
+
+/** Hunk mounted a changeset: the reload it answers, if any, is no longer waiting. */
+function answerMount(state: ReviewState): ReviewState {
+  if (state._tag !== "Switching") return state;
+  const { reload } = state;
+  return { ...state, reload: reload._tag === "Running" ? { _tag: "None" } : reload };
+}
 
 /**
  * Record one view request. A request while `Switching` only replaces the pending intent: the
  * running reconciler reads it after the reload it is waiting on, so the latest request wins.
  */
-function requestSwitch(state: ReviewState, target: View): SwitchRequest {
+function requestSwitch(state: ReviewState, shown: Mount, target: View): SwitchRequest {
   if (state._tag === "Failed") return { _tag: "Ignored" };
   if (state._tag === "Switching") {
     return { _tag: "Queued", state: { ...state, requested: target } };
   }
-  if (state.view === target) return { _tag: "Ignored" };
+  // Hunk is known to show the requested view, so there is nothing to reload. A mount a lost
+  // reload left unconfirmed always switches, so the review lands on a view it can name again.
+  if (state.reload._tag === "None" && shown._tag === "Known" && shown.view === target)
+    return { _tag: "Ignored" };
   return {
     _tag: "Started",
-    state: { _tag: "Switching", mounted: state.view, target, requested: target },
+    state: { _tag: "Switching", reload: state.reload, requested: target },
   };
 }
 
-/** Confirm the view Hunk mounted; outside a switch there is nothing in flight to confirm. */
-function confirmMount(state: ReviewState, view: View): ReviewState {
-  return state._tag === "Switching" ? { ...state, mounted: view } : state;
-}
-
 /**
- * Record the view this reconciler is asking Hunk to load. `changeset_loaded` reads it while the
- * reload is in flight, so it must name the reload that is actually running, not an earlier one.
+ * A switch ended before its reload could be confirmed: the review goes back to reviewing, and a
+ * reload Hunk never answered is lost, so Hunk may still mount a view nobody recorded.
  */
-function beginReload(state: ReviewState, view: View): ReviewState {
-  return state._tag === "Switching" ? { ...state, target: view } : state;
-}
-
-/** A failed switch leaves the last mounted review authoritative. */
 function abandonSwitch(state: ReviewState): ReviewState {
-  return state._tag === "Switching" ? { _tag: "Reviewing", view: state.mounted } : state;
+  if (state._tag !== "Switching") return state;
+  const { reload } = state;
+  return {
+    _tag: "Reviewing",
+    reload: reload._tag === "Running" ? { _tag: "Lost", view: reload.view } : reload,
+  };
 }
 
 // Capture state: session resolution, changeset mounting, and note records.
@@ -631,7 +719,6 @@ function failCapture(review: Review, context: ExtensionContext, error: unknown):
 
 async function saveMutation(
   review: Review,
-  state: ActiveReviewState,
   changeset: ChangesetState,
   note: ExtensionReviewSnapshotNote,
 ): Promise<void> {
@@ -654,8 +741,11 @@ async function saveMutation(
     frozen?.excerpt ?? excerptFor(file?.patch ?? "", note.anchor.oldRange, note.anchor.newRange);
   const body =
     note.markup ?? (note.rationale ? `${note.summary}\n\n${note.rationale}` : note.summary);
-  // A switch keeps the last mounted view authoritative until the replacement mounts.
-  const view = frozen?.view ?? (state._tag === "Switching" ? state.mounted : state.view);
+  // A comment names the view its changeset was mounted as. A mount whose view a failed switch
+  // left unconfirmed names the view that reload asked for: the revision recorded for it is
+  // `unresolved`, so nothing claims Hunk showed that view when it mounted.
+  const mount = mountedAs(review.launch, changeset);
+  const view = frozen?.view ?? (mount._tag === "Known" ? mount.view : mount.reload);
   // Multiplexer mode only: the agent writes while the reviewer reads, so say whether the file
   // still carries the lines these line numbers name. A note pinned to the old side, or to a
   // revision that is not the working tree, has nothing on disk to compare.
@@ -705,42 +795,48 @@ async function runSwitch(
   review: Review,
   context: ExtensionContext,
   signal: AbortSignal,
-  attempted: View,
-  entry: SwitchEntry,
 ): Promise<void> {
   try {
     const session = await ownedSession(review, signal);
-    // A resumed switch reloads before it can finish: the abandoned reload may have mounted its
-    // target, so the recorded view is only trustworthy once this reconciler has reloaded.
-    let trustMounted = entry._tag === "Known";
     while (!signal.aborted && review.state._tag === "Switching") {
       const state = review.state;
-      if (trustMounted && state.mounted === state.requested) {
-        review.state = { _tag: "Reviewing", view: state.mounted };
+      const shown = mountedAs(review.launch, review.changeset);
+      // Hunk answers a reload only after it mounted what the reload asked for, so with no reload
+      // outstanding the recorded mount is what Hunk shows, and asking again changes nothing. A
+      // reload this registration inherited was never answered, so it always reloads first.
+      const shownView = shown._tag === "Known" ? shown.view : undefined;
+      if (state.reload._tag === "None" && shownView === state.requested) {
+        review.state = { _tag: "Reviewing", reload: { _tag: "None" } };
         return;
       }
-      trustMounted = true;
-      attempted = state.requested;
-      review.state = beginReload(state, attempted);
+      const target = state.requested;
+      // `changeset_loaded` reads this while the reload runs, so it must name the reload that is
+      // actually in flight, not an earlier one.
+      review.state = { ...state, reload: { _tag: "Running", view: target } };
       await control(review, signal, [
         "session",
         "reload",
         session,
         "--",
-        ...hunkArgs(attempted, review.launch.base),
+        ...hunkArgs(target, review.launch.base),
       ]);
       if (signal.aborted) return;
-      review.state = confirmMount(review.state, attempted);
+      // The mount already answered this reload through `changeset_loaded`; this only matters if
+      // Hunk's answer arrives without one.
+      review.state = answerMount(review.state);
     }
   } catch (error) {
     // A stopped registration must not rewrite the review or report on it: the next
     // registration resumes the pending switch and confirms what actually mounted.
     if (signal.aborted) return;
-    // A mounted replacement confirms a successful reload even if its CLI response was lost.
-    // Otherwise the previous review remains authoritative.
-    review.state = abandonSwitch(review.state);
+    const state = review.state;
+    if (state._tag !== "Switching") return;
+    // A mount that did arrive was already recorded as this reload's answer. Otherwise Hunk may
+    // still mount what it was last given, so that view is lost, never the previous one.
+    review.state = abandonSwitch(state);
+    const target = state.reload._tag === "None" ? state.requested : state.reload.view;
     try {
-      context.notify(`pi-hunk could not switch to ${attempted}: ${String(error)}`, "error");
+      context.notify(`pi-hunk could not switch to ${target}: ${String(error)}`, "error");
     } catch {
       // A dying Hunk UI must not turn a reported switch failure into an exit.
     }
@@ -753,13 +849,13 @@ function switchView(
   context: ExtensionContext,
   signal: AbortSignal,
 ): void {
-  const request = requestSwitch(review.state, target);
+  const request = requestSwitch(review.state, mountedAs(review.launch, review.changeset), target);
   if (request._tag === "Ignored") return;
   review.state = request.state;
   // The reconciler reports its own failure through the review's notice; this callback must
   // return to Hunk immediately.
   if (request._tag === "Started") {
-    void runSwitch(review, context, signal, target, { _tag: "Known" });
+    void runSwitch(review, context, signal);
   }
 }
 
@@ -792,7 +888,7 @@ export default function hunkBridge(hunk: HunkExtensionAPI): void {
   if (!ownedReview) {
     ownedReview = {
       launch,
-      state: { _tag: "Reviewing", view: launch.view },
+      state: { _tag: "Reviewing", reload: { _tag: "None" } },
       session: { _tag: "Unknown" },
       changeset: { _tag: "Absent" },
       notes: new Map(),
@@ -806,7 +902,7 @@ export default function hunkBridge(hunk: HunkExtensionAPI): void {
     launch.view === "log" ? { _tag: "History" } : { _tag: "SwitchableViews" };
   let bridge: BridgeState = { _tag: "Registered" };
   // Multiplexer mode's one status item and its working-tree watcher; unused in static mode.
-  const live: LiveStatus = { filesChanged: false, watching: false };
+  const live: LiveStatus = { tree: { _tag: "Off" } };
   // Journal writes run one at a time: a save waiting for its revision must not let a later note
   // event overtake it, and the journal keeps the order the user worked in.
   let capture: Promise<void> = Promise.resolve();
@@ -872,13 +968,13 @@ export default function hunkBridge(hunk: HunkExtensionAPI): void {
     // from appearing and disappearing later, and the watcher only ever changes its text.
     if (launch.config.mode === "multiplexer" && review.state._tag !== "Failed") {
       paintLiveStatus(review, live, context);
-      if (!live.watching) watchWorkingTree(review, live);
+      if (live.tree._tag === "Off") watchWorkingTree(review, live);
     }
-    // A switch left pending by the registration this one replaced gets its reconciler back, and
-    // must reload before it can finish: the abandoned reload may have mounted its own target.
+    // A switch left pending by the registration this one replaced gets its reconciler back. The
+    // reload it left behind was never answered, so the reconciler reloads before it can finish.
     const state = review.state;
     if (state._tag === "Switching") {
-      void runSwitch(review, context, cancel.signal, state.requested, { _tag: "Interrupted" });
+      void runSwitch(review, context, cancel.signal);
     }
   });
 
@@ -886,14 +982,15 @@ export default function hunkBridge(hunk: HunkExtensionAPI): void {
     if (bridge._tag !== "Running") return;
     const state = review.state;
     if (state._tag === "Failed") return;
-    // The view Hunk just mounted: a reload in flight is mounting its target, otherwise the
-    // review is showing the stable view the last switch settled on.
-    const view = state._tag === "Switching" ? state.target : state.view;
-    review.state = confirmMount(state, view);
+    // The view Hunk just mounted comes from the reload this registration gave it, never from a
+    // view recorded before the switch: a reload whose CLI failed may still be mounted by Hunk,
+    // and then nothing can tell which view it shows.
+    const mount = mountOf(state.reload, mountedAs(review.launch, review.changeset));
+    review.state = answerMount(state);
     // A changeset reached here because the user reloaded (`r`) or switched views, so the files
     // on disk are the ones this review now carries and nothing is behind anymore.
     if (launch.config.mode === "multiplexer") {
-      live.filesChanged = false;
+      treeLoaded(live);
       paintLiveStatus(review, live, context);
     }
     const files = new Map(
@@ -905,34 +1002,54 @@ export default function hunkBridge(hunk: HunkExtensionAPI): void {
         },
       ]),
     );
-    const key = `${view}\u0000${changeset.title}`;
+    const title = changeset.title;
     const mounted = review.changeset;
-    // Remounting the changeset whose revision is already known only moves the files: the key is
-    // what the revision was derived from, so asking git again would repeat the same question.
-    // `diff` is always the working tree, `branch` the base resolved at launch, `codebase` the
-    // empty tree, and a title that names commit ids cannot go stale.
-    const viewNamesRevision = view === "diff" || view === "branch" || view === "codebase";
-    const reusable = viewNamesRevision || titleNamesCommits(changeset.title);
-    if (reusable && mounted._tag !== "Absent" && mounted.key === key) {
+    if (mount._tag === "Unconfirmed") {
+      // The mount may be the view Hunk showed or the one a lost reload asked for, so no view can
+      // name its revision: the title is recorded verbatim, like any revision git cannot answer.
+      review.changeset = {
+        _tag: "Present",
+        mount,
+        title,
+        revision: { kind: "unresolved", description: title },
+        files,
+      };
+      return;
+    }
+    // Remounting the changeset whose revision is already known only moves the files: the mount
+    // and title are what the revision was derived from, so asking git again would repeat the
+    // same question. `diff` is always the working tree, `branch` the base resolved at launch,
+    // `codebase` the empty tree, and a title that names commit ids cannot go stale.
+    const viewNamesRevision =
+      mount.view === "diff" || mount.view === "branch" || mount.view === "codebase";
+    const reusable = viewNamesRevision || titleNamesCommits(title);
+    if (
+      reusable &&
+      mounted._tag !== "Absent" &&
+      mounted.mount._tag === "Known" &&
+      mounted.mount.view === mount.view &&
+      mounted.title === title
+    ) {
       review.changeset =
         mounted._tag === "Present"
-          ? { _tag: "Present", key, revision: mounted.revision, files }
-          : { _tag: "Reading", key, revision: mounted.revision, files };
+          ? { _tag: "Present", mount, title, revision: mounted.revision, files }
+          : { _tag: "Reading", mount, title, revision: mounted.revision, files };
       return;
     }
     // Resolution is asynchronous: Hunk mounts and paints this changeset now, and a note saved
     // before the revision lands waits for it instead of blocking the render here.
     const reading: ChangesetState = {
       _tag: "Reading",
-      key,
-      revision: resolveRevision(review.launch, view, changeset.title),
+      mount,
+      title,
+      revision: resolveRevision(review.launch, mount.view, title),
       files,
     };
     review.changeset = reading;
     void reading.revision.then((revision) => {
       // A newer mount owns the table by now, so this answer must not replace its entry.
       if (review.changeset !== reading) return;
-      review.changeset = { _tag: "Present", key, revision, files };
+      review.changeset = { _tag: "Present", mount, title, revision, files };
     });
   });
 
@@ -958,7 +1075,7 @@ export default function hunkBridge(hunk: HunkExtensionAPI): void {
           append(review, { _tag: "Remove", id: note.id });
           review.notes.delete(note.id);
         } else {
-          await saveMutation(review, state, changeset, note);
+          await saveMutation(review, changeset, note);
         }
         if (batching) queueChange(review, note.id, kind === "removed");
         // The item counts what the journal holds, so it is repainted after the write, not before.
@@ -1050,14 +1167,7 @@ export default function hunkBridge(hunk: HunkExtensionAPI): void {
     // the changeset Hunk reloads for it, can tell what actually mounted.
     cancel.abort();
     // The watcher belongs to this registration: a replacement starts its own, and a closed tree
-    // must not leave a timer painting into a review this registration no longer owns.
-    clearTimeout(live.timer);
-    live.timer = undefined;
-    try {
-      live.watcher?.close();
-    } catch {
-      // Already closed.
-    }
-    live.watcher = undefined;
+    // must not leave a burst painting into a review this registration no longer owns.
+    stopWatching(live);
   });
 }

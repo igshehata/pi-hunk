@@ -58,7 +58,8 @@ describe("saved review feedback", () => {
     const torn = '{"_tag":"Upsert","note":';
     const read = await collect([{ _tag: "Ready" }, { _tag: "Upsert", note: original }], torn);
     expect(read.notes.map(({ body }) => body)).toEqual(["Original comment"]);
-    expect(read.uncommitted).toEqual({ line: 3, text: torn });
+    expect(read._tag).toBe("Interrupted");
+    if (read._tag === "Interrupted") expect(read.record).toEqual({ line: 3, text: torn });
     // Only an unterminated final record is tolerated; a committed-but-corrupt one still fails.
     await expect(
       collect([{ _tag: "Ready" }, { _tag: "Upsert", note: original }], `${torn}\n`),

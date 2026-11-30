@@ -144,12 +144,24 @@ type ReviewOutcome =
 
 /** The first failure a teardown step saw; later failures never replace it. */
 type Failure = { readonly _tag: "None" } | { readonly _tag: "Failed"; readonly error: Error };
-/** The one-shot release of a frozen launcher. */
-type RootRelease = { readonly _tag: "Held" } | { readonly _tag: "Released" };
-/** First observation that the child closed; the teardown grace window runs from that tick. */
-type ClosedWatch =
-  | { readonly _tag: "Running" }
-  | { readonly _tag: "Observed"; readonly at: number };
+/**
+ * How far a teardown has got: the frozen launcher, whose grace window runs from `startedAt`, its
+ * one-shot release, and the first sighting of the child closed, whose drain window runs from `at`.
+ */
+type TeardownPhase =
+  | { readonly _tag: "Frozen"; readonly startedAt: number }
+  | { readonly _tag: "Released"; readonly startedAt: number }
+  | { readonly _tag: "Exited"; readonly at: number };
+/** Whether the process table can be read, and whether its one warning has been written. */
+type TableAccess =
+  | { readonly _tag: "Readable" }
+  | { readonly _tag: "Unreadable"; readonly error: Error }
+  | { readonly _tag: "Reported"; readonly error: Error };
+/** SIGINT while a review is open: watching for it, ending the review, or already re-raised. */
+type InterruptPhase =
+  | { readonly _tag: "Watching" }
+  | { readonly _tag: "Ending" }
+  | { readonly _tag: "Released" };
 
 const consumed = { consume: true };
 const emptyComponent: Component = { render: () => [], invalidate: () => {} };
@@ -211,7 +223,7 @@ async function abandonReview(recovery: Recovery): Promise<void> {
           (info) => info.size > 0,
           () => false,
         )
-      : read.notes.length > 0 || read.uncommitted !== undefined;
+      : read.notes.length > 0 || read._tag === "Interrupted";
   if (captured) announce(journal);
   else await rm(dirname(journal), { recursive: true }).catch(() => {});
 }
@@ -462,12 +474,12 @@ async function closeChild(child: OwnedChild, warn: (message: string) => void): P
   const terminated = new Set<number>();
   let root: ProcessIdentity | undefined;
   /** Set once the process table cannot be read; teardown then owns only the direct child. */
-  let unenumerable: Error | undefined;
-  let warned = false;
+  let access: TableAccess = { _tag: "Readable" };
   /** Warned once per teardown: a host without a readable table is not a per-tick event. */
-  const reportUnenumerable = (error: Error): void => {
-    if (warned) return;
-    warned = true;
+  const reportUnenumerable = (): void => {
+    if (access._tag !== "Unreadable") return;
+    const { error } = access;
+    access = { _tag: "Reported", error };
     warn(
       `Cannot read the process table (${error.message}); stopping only the Hunk process itself. Processes it started may survive.`,
     );
@@ -535,7 +547,7 @@ async function closeChild(child: OwnedChild, warn: (message: string) => void): P
       return table;
     } catch (error) {
       // A host without a usable ps still has to be able to close its own child.
-      unenumerable ??= asError(error);
+      if (access._tag === "Readable") access = { _tag: "Unreadable", error: asError(error) };
       return undefined;
     }
   };
@@ -573,20 +585,19 @@ async function closeChild(child: OwnedChild, warn: (message: string) => void): P
   // Freeze the launcher before rescanning so its captured descendants remain
   // traversal anchors until the owned tree is drained.
   const initial = refresh();
-  if (unenumerable) {
-    reportUnenumerable(unenumerable);
+  if (access._tag !== "Readable") {
+    reportUnenumerable();
     await stopDirect();
     return;
   }
   sendRoot("SIGSTOP", initial);
   sendDescendants(refresh());
 
-  const startedAt = Date.now();
-  let release: RootRelease = { _tag: "Held" };
-  let observed: ClosedWatch = { _tag: "Running" };
+  // Every later step measures its grace window from the freeze; the release is one-shot.
+  let phase: TeardownPhase = { _tag: "Frozen", startedAt: Date.now() };
   const releaseRoot = (current: Map<number, ProcessIdentity>) => {
-    if (release._tag === "Released") return;
-    release = { _tag: "Released" };
+    if (phase._tag !== "Frozen") return;
+    phase = { _tag: "Released", startedAt: phase.startedAt };
     sendRoot("SIGTERM", current);
     sendRoot("SIGCONT", current);
   };
@@ -608,23 +619,25 @@ async function closeChild(child: OwnedChild, warn: (message: string) => void): P
     while (!monitorRun.signal.aborted) {
       await idleTick(20, monitorRun.signal);
       if (monitorRun.signal.aborted) break;
-      if (child.lifecycle._tag === "Exited" && observed._tag === "Running")
-        observed = { _tag: "Observed", at: Date.now() };
+      if (child.lifecycle._tag === "Exited" && phase._tag !== "Exited")
+        phase = { _tag: "Exited", at: Date.now() };
       const current = refresh();
       sendDescendants(current);
       const live = current === undefined ? undefined : liveProcesses(descendants, current);
       if (
-        release._tag === "Held" &&
+        phase._tag === "Frozen" &&
         child.lifecycle._tag === "Running" &&
         current !== undefined &&
         live !== undefined &&
         live.length === 0
       )
         releaseRoot(current);
+      // The window runs from the freeze until the child is seen closed, then from that sighting.
+      const elapsed = Date.now() - (phase._tag === "Exited" ? phase.at : phase.startedAt);
       if (child.lifecycle._tag === "Exited") {
         if (live?.length === 0) break;
-        if (observed._tag === "Observed" && Date.now() - observed.at >= 2_000) break;
-      } else if (Date.now() - startedAt >= 2_000) {
+        if (phase._tag === "Exited" && elapsed >= 2_000) break;
+      } else if (elapsed >= 2_000) {
         break;
       }
     }
@@ -636,8 +649,8 @@ async function closeChild(child: OwnedChild, warn: (message: string) => void): P
     const atSettle: Failure = failure.current;
     if (child.lifecycle._tag === "Running") {
       // The table can disappear mid-teardown; the launcher is still ours to stop.
-      if (unenumerable) {
-        reportUnenumerable(unenumerable);
+      if (access._tag !== "Readable") {
+        reportUnenumerable();
         await stopDirect();
         return;
       }
@@ -653,9 +666,9 @@ async function closeChild(child: OwnedChild, warn: (message: string) => void): P
       throw new HunkTeardownError("Hunk process teardown could not be verified", atVerify.error);
     // Nothing captured before the table went away can be verified afterwards.
     await waitForProcesses(descendants, (error) => {
-      unenumerable ??= error;
+      if (access._tag === "Readable") access = { _tag: "Unreadable", error };
     });
-    if (unenumerable) reportUnenumerable(unenumerable);
+    reportUnenumerable();
   } finally {
     monitorRun.abort();
     clearTimeout(escalation);
@@ -829,8 +842,11 @@ export function createHost(bindings: HostBindings) {
    * outside one.
    */
   function watchInterrupt(): () => void {
-    let ending = false;
+    let phase: InterruptPhase = { _tag: "Watching" };
+    // The first interrupt's timer and a second interrupt both land here; only one re-raises.
     const release = (): void => {
+      if (phase._tag === "Released") return;
+      phase = { _tag: "Released" };
       process.removeListener("SIGINT", handler);
       // A teardown that never settled leaves the review's journal unnamed; it is the only copy.
       if (pendingJournal !== undefined && abandoned.size === 0) announce(pendingJournal);
@@ -846,11 +862,12 @@ export function createHost(bindings: HostBindings) {
     };
     const handler = (): void => {
       // A second interrupt is the user refusing to wait for a teardown that may be hung.
-      if (ending) {
+      if (phase._tag === "Ending") {
         release();
         return;
       }
-      ending = true;
+      if (phase._tag === "Released") return;
+      phase = { _tag: "Ending" };
       // The signal is re-raised once the review is closed, so this process is leaving.
       hostClosing = true;
       void Promise.race([stopCurrent().catch(() => undefined), delay(INTERRUPT_GRACE_MS)]).then(
@@ -1061,11 +1078,11 @@ export function createHost(bindings: HostBindings) {
         await abandonReview(recovery);
         return { _tag: "Finished" };
       }
-      const { notes, uncommitted } = read;
+      const { notes } = read;
       // An interrupted append costs only that record; say which one and what still survived.
-      if (uncommitted !== undefined)
+      if (read._tag === "Interrupted")
         session.ctx.ui.notify(
-          `Hunk journal ${journal} ends with an unfinished record (line ${uncommitted.line}), which was not replayed. ${
+          `Hunk journal ${journal} ends with an unfinished record (line ${read.record.line}), which was not replayed. ${
             notes.length === 0
               ? "No comment was captured; the journal is kept for recovery."
               : `${notes.length} saved comment(s) were handed off; the newest saved change may be missing.`
@@ -1073,7 +1090,7 @@ export function createHost(bindings: HostBindings) {
           "warning",
         );
       if (notes.length === 0) {
-        if (!abnormal && uncommitted === undefined) await rm(directory, { recursive: true });
+        if (!abnormal && read._tag === "Complete") await rm(directory, { recursive: true });
         return { _tag: "Finished" };
       }
       // The same handoff the live review uses: the interrupt wait and its notices live in
