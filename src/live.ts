@@ -1,11 +1,11 @@
 import { watch, type FSWatcher } from "node:fs";
 import { open, mkdtemp, rm, writeFile, type FileHandle } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { join, resolve } from "node:path";
 import type { Config, ReviewEvent, ReviewLaunch, ReviewNote, View } from "./contract.js";
 import { deliver, type DeliveryTarget, type SendUserMessage } from "./deliver.js";
 import { formatLiveChange } from "./feedback.js";
-import type { HostContext } from "./host.js";
+import { sessionCwd, type HostContext } from "./host.js";
 import {
   detectMultiplexer,
   resolveHunk,
@@ -16,7 +16,7 @@ import {
 import { launchBase } from "./views.js";
 
 /** What a live review needs from a session; `HostContext` satisfies it. */
-type LiveContext = DeliveryTarget & { readonly cwd: string };
+type LiveContext = DeliveryTarget;
 
 type LiveSession = { readonly ctx: HostContext; readonly config: Config };
 
@@ -42,6 +42,7 @@ interface LiveOpen {
   readonly _tag: "Open";
   readonly pane: Pane;
   readonly multiplexer: Multiplexer;
+  readonly cwd: string;
   readonly journal: string;
   readonly directory: string;
   readonly ctx: LiveContext;
@@ -365,10 +366,11 @@ export function createLiveReview(bindings: {
   }
 
   async function openNow(session: LiveSession, view: View): Promise<LiveOpenResult> {
+    const cwd = sessionCwd(session.ctx);
     const current = state;
     if (current._tag === "Open") {
       const alive = await current.multiplexer.alive(current.pane).catch(() => false);
-      if (alive) {
+      if (alive && resolve(current.cwd) === resolve(cwd)) {
         try {
           await current.multiplexer.focus(current.pane);
         } catch (error) {
@@ -380,8 +382,10 @@ export function createLiveReview(bindings: {
         }
         return "focused";
       }
-      // The pane went away without its `Exited` record (killed, or crashed before the trap ran).
-      // Its queued comments were saved, so they still go to the agent before the review ends.
+      // The pane went away without its `Exited` record (killed, or crashed before the trap ran), or
+      // the session moved to another directory (OMP's `/move` or `/wt`) and the pane reviews the
+      // old one. Either way the same agent still owns the saved comments: the queued ones go to it
+      // before the pane closes and a review opens where the session is now.
       sendBatch(current);
       await current.sending;
       await tearDown(current, current.failure);
@@ -395,7 +399,7 @@ export function createLiveReview(bindings: {
       const hunk = await resolveHunk(process.env);
       // Every launch carries the base when one exists: the bridge needs it to switch to the
       // branch view inside Hunk. Only that view refuses to open without one.
-      const resolvedBase = await launchBase(session.ctx.cwd, session.config, view);
+      const resolvedBase = await launchBase(cwd, session.config, view);
       if (resolvedBase._tag === "Refused") throw new Error(resolvedBase.message);
       directory = await mkdtemp(join(tmpdir(), "pi-hunk-"));
       const journal = join(directory, "notes.jsonl");
@@ -403,7 +407,7 @@ export function createLiveReview(bindings: {
       await writeFile(journal, "", { mode: 0o600, flag: "wx" });
       const launcher = join(directory, "launch.sh");
       const launch: ReviewLaunch = {
-        cwd: session.ctx.cwd,
+        cwd,
         view,
         config: session.config,
         journal,
@@ -415,11 +419,12 @@ export function createLiveReview(bindings: {
         launch,
         env: process.env,
       });
-      pane = await multiplexer.open(session.ctx.cwd, launcher);
+      pane = await multiplexer.open(cwd, launcher);
       const review: LiveOpen = {
         _tag: "Open",
         pane,
         multiplexer,
+        cwd,
         journal,
         directory,
         ctx: session.ctx,

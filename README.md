@@ -10,7 +10,8 @@ agent gets them.
 
 ## Install
 
-You need Node.js 22.19+ and [Hunk](https://hunk.dev) 0.25.0+ on your `PATH`.
+You need Node.js 22.19+, [Hunk](https://hunk.dev) 0.25.0+ on your `PATH`, and Oh My Pi 19.3.0+ if
+you use OMP.
 
 ```sh
 omp plugin install pi-hunk   # Oh My Pi

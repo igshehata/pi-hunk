@@ -18,11 +18,13 @@ import { formatFeedback, readFeedback } from "./feedback.js";
 import { createLiveReview } from "./live.js";
 import { hunkArgs, launchBase } from "./views.js";
 
-interface Terminal {
-  stop(): void;
-  start(): void;
-  requestRender(force?: boolean): void;
-}
+/**
+ * What a `ui.custom` factory receives. Pi hands over its TUI to stop and restart; OMP 19.3+ lends
+ * the terminal to one `suspend` run and takes it back once that settles.
+ */
+type Terminal =
+  | { stop(): void; start(): void; requestRender(force?: boolean): void }
+  | { suspend<R>(run: () => Promise<R>): Promise<R> };
 interface Component {
   render(width: number): string[];
   invalidate(): void;
@@ -30,6 +32,8 @@ interface Component {
 export interface HostContext {
   readonly mode: string;
   readonly cwd: string;
+  /** Live session manager; `getCwd()` follows directory moves such as OMP's `/move` and `/wt`. */
+  readonly sessionManager?: { getCwd(): string };
   isIdle(): boolean;
   abort(): void;
   readonly ui: ConfigUI & {
@@ -43,6 +47,16 @@ export interface HostContext {
       ) => Component | Promise<Component>,
     ): Promise<T>;
   };
+}
+
+/**
+ * The session's live working directory. Both hosts build `ctx.cwd` as a plain string when they
+ * dispatch an event, so after OMP's `/move` or `/wt` the context saved at `session_start` still
+ * holds the old path while `sessionManager.getCwd()` follows the move.
+ */
+export function sessionCwd(ctx: Pick<HostContext, "cwd" | "sessionManager">): string {
+  const cwd = ctx.sessionManager?.getCwd();
+  return cwd && cwd.length > 0 ? cwd : ctx.cwd;
 }
 export interface HostBindings {
   readonly bridge: string;
@@ -686,15 +700,30 @@ async function runChild(
   warn: (message: string) => void,
   hostClosing: () => boolean,
 ): Promise<ReviewOutcome> {
-  let outcome: ReviewOutcome;
-  try {
-    tui.stop();
-    outcome = await ownChild(launch, bridge, signal, warn);
-  } catch (error) {
-    outcome = { _tag: "Failed", error: asError(error) };
+  // Set by the run itself: a terminal that fails to come back must not hide how the review ended.
+  const ran: { outcome?: ReviewOutcome } = {};
+  const review = async (): Promise<ReviewOutcome> => {
+    let outcome: ReviewOutcome;
+    try {
+      outcome = await ownChild(launch, bridge, signal, warn);
+    } catch (error) {
+      outcome = { _tag: "Failed", error: asError(error) };
+    }
+    // A crash or kill skips Hunk's own restore: give the screen back before restarting the host.
+    if (endedWithoutRestore(outcome)) undoHunkTerminal();
+    ran.outcome = outcome;
+    return outcome;
+  };
+  if ("suspend" in tui) {
+    // OMP takes the terminal back and repaints itself once the run settles.
+    const lent = await tui.suspend(review).then(
+      () => undefined,
+      (error: unknown) => asError(error),
+    );
+    return ran.outcome ?? { _tag: "Failed", error: lent ?? new Error("The terminal was not lent") };
   }
-  // A crash or kill skips Hunk's own restore: give the screen back before restarting the host.
-  if (endedWithoutRestore(outcome)) undoHunkTerminal();
+  tui.stop();
+  const outcome = await review();
   // A review cancelled because the host process is quitting leaves the terminal to the host, which
   // restores it right after this settles. Starting the TUI here would make it query the terminal
   // while that restore is already in flight: the reply arrives once the shell owns the tty again
@@ -953,9 +982,10 @@ export function createHost(bindings: HostBindings) {
       await access(bindings.bridge);
       signal.throwIfAborted();
       await requireHunk(signal);
+      const cwd = sessionCwd(session.ctx);
       // Every launch carries the base when one exists: the bridge needs it to switch to the
       // branch view inside Hunk. Only that view refuses to open without one.
-      const resolvedBase = await launchBase(session.ctx.cwd, session.config, view);
+      const resolvedBase = await launchBase(cwd, session.config, view);
       signal.throwIfAborted();
       if (resolvedBase._tag === "Refused") {
         session.ctx.ui.notify(resolvedBase.message, "error");
@@ -972,7 +1002,7 @@ export function createHost(bindings: HostBindings) {
       // the multiplexer fallback must not paint a live status or mark notes stale. The saved
       // config is untouched.
       const launchData: ReviewLaunch = {
-        cwd: session.ctx.cwd,
+        cwd,
         view,
         config: { ...session.config, mode: "static" },
         journal,
