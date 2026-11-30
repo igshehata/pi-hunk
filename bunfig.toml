@@ -8,3 +8,18 @@
 # runs no dependency lifecycle scripts unless a package is listed in
 # `trustedDependencies`, so no explicit `ignore-scripts` setting is needed.
 minimumReleaseAge = 604800
+# Host SDKs are type and load-check stand-ins for the OMP binary users already run, never shipped:
+# they must match the host's current release even inside the seven days.
+minimumReleaseAgeExcludes = [
+  "@oh-my-pi/pi-tui",
+  "@oh-my-pi/pi-natives",
+  "@oh-my-pi/pi-natives-darwin-arm64",
+  "@oh-my-pi/pi-natives-darwin-x64",
+  "@oh-my-pi/pi-natives-linux-arm64",
+  "@oh-my-pi/pi-natives-linux-x64",
+  "@oh-my-pi/pi-natives-win32-arm64",
+  "@oh-my-pi/pi-natives-win32-x64",
+  "@oh-my-pi/pi-utils",
+  "@oh-my-pi/pi-wire",
+  "@oh-my-pi/omptype",
+]

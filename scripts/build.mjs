@@ -6,7 +6,7 @@ const hostModules = {
   "@earendil-works/pi-coding-agent": true,
   "@earendil-works/pi-tui": true,
   "@oh-my-pi/pi-coding-agent": true,
-  "@oh-my-pi/pi-tui": true,
+  "@oh-my-pi/pi-tui/driver/input/decoder": true,
   "hunkdiff/extension": true,
 };
 
