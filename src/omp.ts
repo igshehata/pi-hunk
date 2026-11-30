@@ -20,7 +20,11 @@ function matchesKey(data: string, key: string): boolean {
   if (decoded === undefined || decoded.kind === "release") return false;
   const plus = key.lastIndexOf("+", key.length - 2);
   const base = key.slice(plus + 1);
-  return decoded.id === key.slice(0, plus + 1) + (ompKeyNames[base] ?? base);
+  if (decoded.id === key.slice(0, plus + 1) + (ompKeyNames[base] ?? base)) return true;
+  // Without the Kitty protocol, Ctrl+H, I, J and M send the very bytes of Backspace, Tab and Enter,
+  // which OMP names as those keys. The byte is still the chord the user configured, as on Pi.
+  const code = data.length === 1 ? data.charCodeAt(0) : 0;
+  return code >= 1 && code <= 26 && key === `ctrl+${String.fromCharCode(code + 96)}`;
 }
 
 export default function ompHunk(omp: ExtensionAPI): void {
