@@ -1,5 +1,27 @@
 # pi-hunk
 
+## 2.1.0
+
+### Minor Changes
+
+- 68a2e9f: Batch comments in multiplexer mode. Set `comments` to `batch` in `/hunk config` and saved
+  comments wait in Hunk instead of reaching the agent one by one. Press the prefix then
+  <kbd>Enter</kbd> (the new `send` key) in Hunk to send everything queued as one message; quitting
+  Hunk sends the rest. The status line shows how many changes are queued. The default stays `live`.
+
+### Patch Changes
+
+- 506e938: If switching views inside Hunk fails but Hunk loads the new view anyway, comments on it
+  no longer claim the previous view's revision; their revision is given as Hunk's own description.
+- 4e00fba: Works with Oh My Pi 19.3, which refused to install pi-hunk
+  (`Export named 'isKeyRelease' not found`); Oh My Pi 19.3.0 or newer is now required, Pi is
+  unaffected. Reviews now open in the session's current directory after `/move` or `/wt`; an open
+  side pane for the old directory is closed, sending any queued comments first, and Hunk reopens in
+  the new one.
+- b0f9e83: On Oh My Pi, a prefix of `ctrl+h`, `ctrl+i`, `ctrl+j` or `ctrl+m` works again in
+  terminals without the Kitty keyboard protocol, where those keys arrive as Backspace, Tab and
+  Enter.
+
 ## 2.0.1
 
 ### Patch Changes
