@@ -8,7 +8,6 @@ import { hunkArgs } from "./views.js";
 export type MultiplexerKind = "herdr" | "rex" | "tern";
 
 export interface Pane {
-  readonly kind: MultiplexerKind;
   readonly id: string;
 }
 
@@ -30,13 +29,25 @@ export interface Multiplexer {
 const CLI_TIMEOUT_MS = 10_000;
 const CLI_MAX_OUTPUT = 1024 * 1024;
 
-interface CliOutcome {
-  /** Exit status; null when the CLI never ran (missing binary, timeout, spawn failure). */
-  readonly code: number | null;
-  readonly stdout: string;
-  readonly stderr: string;
-  readonly error?: Error;
-}
+/**
+ * How one CLI call ended. `Exited` carries Node's own description of a non-zero exit (it names the
+ * command line), empty for exit 0; `Unavailable` is a CLI that never ran to an exit status
+ * (missing binary, timeout, spawn failure, runaway output).
+ */
+type CliOutcome =
+  | {
+      readonly _tag: "Exited";
+      readonly code: number;
+      readonly message: string;
+      readonly stdout: string;
+      readonly stderr: string;
+    }
+  | {
+      readonly _tag: "Unavailable";
+      readonly error: Error;
+      readonly stdout: string;
+      readonly stderr: string;
+    };
 
 /**
  * Runs one CLI call without a shell, with the host's environment, and reports the exit instead of
@@ -53,9 +64,16 @@ function invoke(
     [...args],
     { encoding: "utf8", timeout: CLI_TIMEOUT_MS, maxBuffer: CLI_MAX_OUTPUT, env },
     (error, stdout, stderr) => {
+      if (error === null) {
+        settle({ _tag: "Exited", code: 0, message: "", stdout, stderr });
+        return;
+      }
       // `code` is a number for an exit and a string for a spawn failure ("ENOENT").
-      const code = error !== null && typeof error.code === "number" ? error.code : null;
-      settle({ code: error === null ? 0 : code, stdout, stderr, error: error ?? undefined });
+      settle(
+        typeof error.code === "number"
+          ? { _tag: "Exited", code: error.code, message: error.message, stdout, stderr }
+          : { _tag: "Unavailable", error, stdout, stderr },
+      );
     },
   );
   return promise;
@@ -63,11 +81,19 @@ function invoke(
 
 /** The CLI's own words: its stderr when it wrote one, otherwise the spawn/timeout error. */
 function describe(binary: string, outcome: CliOutcome): string {
-  if (outcome.code === null && outcome.error !== undefined) {
-    return `${basename(binary)} could not run: ${outcome.error.message}`;
+  switch (outcome._tag) {
+    case "Unavailable":
+      return `${basename(binary)} could not run: ${outcome.error.message}`;
+    case "Exited": {
+      const detail = outcome.stderr.trim() || outcome.message.trim() || "no error output";
+      return `${basename(binary)} failed: ${detail}`;
+    }
   }
-  const detail = outcome.stderr.trim() || outcome.error?.message.trim() || "no error output";
-  return `${basename(binary)} failed: ${detail}`;
+}
+
+/** True for a CLI that ran and exited with `code`. */
+function exitedWith(outcome: CliOutcome, code: number): boolean {
+  return outcome._tag === "Exited" && outcome.code === code;
 }
 
 /** Runs one call and returns its stdout; a failure carries the CLI's stderr. */
@@ -77,7 +103,7 @@ async function call(
   env: NodeJS.ProcessEnv,
 ): Promise<string> {
   const outcome = await invoke(binary, args, env);
-  if (outcome.code !== 0) throw new Error(describe(binary, outcome));
+  if (!exitedWith(outcome, 0)) throw new Error(describe(binary, outcome));
   return outcome.stdout;
 }
 
@@ -118,7 +144,7 @@ async function closePane(
   alreadyGone: (outcome: CliOutcome) => boolean,
 ): Promise<void> {
   const outcome = await invoke(binary, args, env);
-  if (outcome.code === 0 || alreadyGone(outcome)) return;
+  if (exitedWith(outcome, 0) || alreadyGone(outcome)) return;
   throw new Error(describe(binary, outcome));
 }
 
@@ -155,7 +181,7 @@ function createHerdr(hostPane: string, binary: string, env: NodeJS.ProcessEnv): 
       // Only an `exec`ed process makes Herdr close the pane when it exits; a plain `run` would
       // leave the shell prompt behind after `q`.
       await run(["pane", "run", id, `exec /bin/sh '${launcher}'`]);
-      return { kind: "herdr", id };
+      return { id };
     },
     async focus() {
       // The pane is always the host pane's right neighbour (it was split from it).
@@ -169,7 +195,7 @@ function createHerdr(hostPane: string, binary: string, env: NodeJS.ProcessEnv): 
     },
     async alive(pane) {
       const outcome = await invoke(binary, ["pane", "get", pane.id], env);
-      return outcome.code === 0;
+      return exitedWith(outcome, 0);
     },
   };
 }
@@ -209,17 +235,19 @@ function createRex(hostPane: string, binary: string, env: NodeJS.ProcessEnv): Mu
       if (typeof id !== "string" || id === "") {
         throw new Error(`${basename(binary)} returned no block_ids[0]: ${stdout.trim()}`);
       }
-      return { kind: "rex", id };
+      return { id };
     },
     async focus(pane) {
       await run(["focus", pane.id]);
     },
     async close(pane) {
-      await closePane(binary, ["block", "close", pane.id], env, (outcome) => outcome.code === 3);
+      await closePane(binary, ["block", "close", pane.id], env, (outcome) =>
+        exitedWith(outcome, 3),
+      );
     },
     async alive(pane) {
       const outcome = await invoke(binary, ["block", "inspect", pane.id, "--json"], env);
-      return outcome.code === 0;
+      return exitedWith(outcome, 0);
     },
   };
 }
@@ -247,7 +275,7 @@ function createTern(hostPane: string, binary: string, env: NodeJS.ProcessEnv): M
       const id = readId(parseJson(binary, stdout), ["block"], binary);
       // A split never moves focus, so an unfocused pane would leave the user typing into the agent.
       await run(["focus", id, "--json"]);
-      return { kind: "tern", id };
+      return { id };
     },
     async focus(pane) {
       await run(["focus", pane.id, "--json"]);
@@ -261,7 +289,7 @@ function createTern(hostPane: string, binary: string, env: NodeJS.ProcessEnv): M
       const outcome = await invoke(binary, ["process", pane.id, "--json"], env);
       // Exit 1 means the block is gone; exit 0 with `child: null` means its program exited but the
       // block is still on screen, which is not a pane Hunk can be focused in.
-      if (outcome.code !== 0) return false;
+      if (!exitedWith(outcome, 0)) return false;
       try {
         const json: unknown = JSON.parse(outcome.stdout);
         if (typeof json !== "object" || json === null || !("child" in json)) return false;

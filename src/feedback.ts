@@ -54,11 +54,14 @@ export interface UncommittedRecord {
   readonly text: string;
 }
 
-/** The committed notes plus, at most, the one record an interrupted append left behind. */
-export interface FeedbackRead {
-  readonly notes: readonly ReviewNote[];
-  readonly uncommitted?: UncommittedRecord;
-}
+/** The committed notes, and whether an interrupted append left one unreplayed record behind. */
+export type FeedbackRead =
+  | { readonly _tag: "Complete"; readonly notes: readonly ReviewNote[] }
+  | {
+      readonly _tag: "Interrupted";
+      readonly notes: readonly ReviewNote[];
+      readonly record: UncommittedRecord;
+    };
 
 /**
  * Readline hands back a final line whether or not it was terminated, and only the file itself
@@ -97,7 +100,6 @@ export async function readFeedback(journal: string, signal?: AbortSignal): Promi
   const lines = createInterface({ input: stream, crlfDelay: Infinity });
   try {
     let state: JournalState = { _tag: "AwaitingBridge" };
-    let uncommitted: UncommittedRecord | undefined;
     // One record is held back so the last line of the file is known to be the last line.
     let held: { readonly line: number; readonly text: string } | undefined;
     let position = 0;
@@ -121,12 +123,16 @@ export async function readFeedback(journal: string, signal?: AbortSignal): Promi
         } catch {
           event = undefined;
         }
-        if (event === undefined) uncommitted = { line: held.line, text: held.text };
-        else state = replay(state, event);
+        if (event === undefined)
+          return {
+            _tag: "Interrupted",
+            notes: recordedNotes(state),
+            record: { line: held.line, text: held.text },
+          };
+        state = replay(state, event);
       }
     }
-    const notes = recordedNotes(state);
-    return uncommitted === undefined ? { notes } : { notes, uncommitted };
+    return { _tag: "Complete", notes: recordedNotes(state) };
   } catch (error) {
     throw journalFailure(journal, error);
   } finally {
